@@ -12,6 +12,7 @@ import org.tensorflow.lite.support.common.FileUtil
 import java.nio.ByteBuffer
 import javax.inject.Inject
 import kotlin.jvm.Volatile
+import kotlin.math.pow
 
 class LandmarkClassifier @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -19,6 +20,7 @@ class LandmarkClassifier @Inject constructor(
 ) {
     companion object {
         private const val TAG = "LandmarkClassifier"
+        private const val OPTIMAL_TEMPERATURE = 0.6492f
         const val MODEL_FILE = "model_int8.tflite"
         const val INPUT_SIZE = 300
         const val NUM_THREADS = 4
@@ -91,11 +93,36 @@ class LandmarkClassifier @Inject constructor(
         buffer.rewind()
 
         val outShape = currentInterpreter.getOutputTensor(0).shape()
-        val logits = synchronized(inferenceLock) {
+
+        val rawProbabilities = synchronized(inferenceLock) {
             runInference(currentInterpreter, buffer, outShape)
         }
 
-        return topKResults(logits, TOP_K)
+        val calibratedProbabilities = applyTemperatureScaling(rawProbabilities)
+
+        return topKResults(calibratedProbabilities, TOP_K)
+    }
+
+    private fun applyTemperatureScaling(rawProbabilities: FloatArray): FloatArray {
+        if (OPTIMAL_TEMPERATURE == 1.0f) return rawProbabilities
+
+        val alpha = 1.0f / OPTIMAL_TEMPERATURE
+        val scaledProbs = FloatArray(rawProbabilities.size)
+        var sum = 0.0f
+
+        for (i in rawProbabilities.indices) {
+            val p = maxOf(rawProbabilities[i], 1e-7f)
+            scaledProbs[i] = p.toDouble().pow(alpha.toDouble()).toFloat()
+            sum += scaledProbs[i]
+        }
+
+        if (sum > 0) {
+            for (i in scaledProbs.indices) {
+                scaledProbs[i] /= sum
+            }
+        }
+
+        return scaledProbs
     }
 
     private fun topKResults(logits: FloatArray, k: Int): List<RecognitionResult> {
